@@ -10,16 +10,27 @@ This is an early-stage personal productivity app, built in public as a native ma
 
 - Native macOS menu bar timer
 - Compact pill-style countdown with progress fill
-- Matte green running state with a subtle stamped edge
+- Matte green focus state with a subtle stamped edge
+- Matte yellow break state
 - System-colored paused state
 - Start and pause focus sessions
 - Automatic short breaks after focus sessions
+- Four-dot Pomodoro set indicator for the standard 4 focus cycles
 - Skip break when currently on a break
+- `No Break No Gain` mode to disable breaks and keep focus cycles rolling
 - Reset current focus session
-- Local notifications when focus or break ends
+- Auto-pause focus sessions after 5 minutes without keyboard or mouse activity
+- Local notifications with a soft chime when focus or break ends
 - Local timer restore across app rebuilds/restarts
+- Fresh daily reset for the timer and task list
 - Completed focus sessions saved locally
-- Daily productivity goal tracker set to 370 minutes
+- Local task list with per-task focus time allocation
+- Complete a task to strike it through and assign elapsed focus time
+- XLSX export for daily task tracking
+- Daily productivity goal tracker with 15 dots for reaching 370 completed focus minutes
+- Momentum campfire that cools down while the timer is not running
+- Next Win prompt for the next productivity milestone
+- End-of-shift ETA for reaching the daily goal
 - Public-repo safety checks for obvious secrets
 
 ## Why Flowy?
@@ -33,19 +44,25 @@ The design direction is:
 - No account required
 - No cloud dependency
 - Local data first
+- No keylogging or activity tracking beyond aggregate macOS idle time
 - Native macOS feel
 
 ## Screens and Feel
 
-The menu bar item is the main interface. When a session is running, the pill fills from left to right. When paused, it falls back to system colors and keeps a light edge so it still feels present without shouting.
+The menu bar item is the main interface. When a session is running, the pill fills from left to right. Focus sessions use matte green, breaks use matte yellow, and paused sessions fall back to system colors with a light edge so the timer still feels present without shouting.
 
 The menu includes:
 
 - Current Pomodoro timer
-- Daily productivity progress, currently `0 / 370m`
-- Start/Pause
-- Skip Break, only while on a break
-- Reset Focus
+- Momentum campfire beside the current timer
+- Pomodoro set progress, shown as four subtle dots
+- Next Win milestone prompt
+- End-of-shift ETA
+- Daily productivity progress, shown as dots for the focus blocks needed to reach 370 minutes
+- Task list with completion and time assignment controls
+- Daily task tracking export to `.xlsx`
+- Spotify-style timer controls for start, pause, continue, reset, and break skipping
+- iPhone-style `No Break, No Gain` switch
 - Quit
 
 ## Local Data
@@ -57,6 +74,8 @@ Flowy stores timer state and completed focus sessions locally at:
 ```
 
 That file lives outside the repository. Rebuilding the app keeps your current timer and history without adding personal data to Git.
+
+At the start of a new calendar day, Flowy resets the current timer back to a fresh paused focus session and clears the task list, so each workday starts clean. Historical completed focus sessions stay stored locally for daily stats.
 
 ## Requirements
 

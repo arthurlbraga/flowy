@@ -19,3 +19,6 @@ DerivedData/
 *.key
 *.keystore
 secrets/
+
+# Local Codex/project memory, not for the public repository
+LOCAL_PROJECT_MEMORY.md
