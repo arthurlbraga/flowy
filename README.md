@@ -25,10 +25,16 @@ This is an early-stage personal productivity app, built in public as a native ma
 - Fresh daily reset for the timer and task list
 - Completed focus sessions saved locally
 - Local task list with per-task focus time allocation
+- Lightweight subtasks under each task
+- Task-level GitHub and Jira links with custom display titles
+- Remove tasks directly from the menu
 - Complete a task to strike it through and assign elapsed focus time
+- Correct a task's elapsed time directly from the menu
+- Rebalance spilled time by moving minutes between tasks
+- Copy only task lines to the clipboard
 - XLSX export for daily task tracking
+- Automatic daily XLSX safety export before task timings reset
 - Daily productivity goal tracker with 15 dots for reaching 370 completed focus minutes
-- Momentum campfire that cools down while the timer is not running
 - Next Win prompt for the next productivity milestone
 - End-of-shift ETA for reaching the daily goal
 - Public-repo safety checks for obvious secrets
@@ -54,12 +60,12 @@ The menu bar item is the main interface. When a session is running, the pill fil
 The menu includes:
 
 - Current Pomodoro timer
-- Momentum campfire beside the current timer
 - Pomodoro set progress, shown as four subtle dots
 - Next Win milestone prompt
 - End-of-shift ETA
 - Daily productivity progress, shown as dots for the focus blocks needed to reach 370 minutes
-- Task list with completion and time assignment controls
+- Task list with subtasks, links, completion, and time assignment controls
+- Clipboard copy for task-only lines
 - Daily task tracking export to `.xlsx`
 - Spotify-style timer controls for start, pause, continue, reset, and break skipping
 - iPhone-style `No Break, No Gain` switch
@@ -75,7 +81,13 @@ Flowy stores timer state and completed focus sessions locally at:
 
 That file lives outside the repository. Rebuilding the app keeps your current timer and history without adding personal data to Git.
 
-At the start of a new calendar day, Flowy resets the current timer back to a fresh paused focus session and clears the task list, so each workday starts clean. Historical completed focus sessions stay stored locally for daily stats.
+At the start of a new calendar day, Flowy automatically writes the previous day's task tracking export to:
+
+```text
+~/Downloads/Flowy Exports/
+```
+
+Then it resets the current timer back to a fresh paused focus session. Unfinished tasks carry into the new day with their tracked time reset to zero, while completed tasks drop off the active list. Historical completed focus sessions stay stored locally for daily stats.
 
 ## Requirements
 

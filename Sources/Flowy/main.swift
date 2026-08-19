@@ -101,9 +101,29 @@ struct CompletedFocusSession: Codable {
     let duration: TimeInterval
 }
 
+struct FocusRunInterval: Codable, Equatable {
+    let startedAt: Date
+    let endedAt: Date
+}
+
 struct TaskTimeAllocation: Codable, Equatable {
     let endedAt: Date
     let duration: TimeInterval
+}
+
+struct TaskSubtask: Codable, Identifiable, Equatable {
+    let id: UUID
+    var title: String
+
+    init(id: UUID = UUID(), title: String) {
+        self.id = id
+        self.title = title
+    }
+}
+
+struct TaskLink: Codable, Equatable {
+    var title: String
+    var url: String
 }
 
 struct TrackedTask: Codable, Identifiable, Equatable {
@@ -112,19 +132,28 @@ struct TrackedTask: Codable, Identifiable, Equatable {
     var allottedSeconds: TimeInterval
     var completedAt: Date?
     var allocations: [TaskTimeAllocation]?
+    var subtasks: [TaskSubtask]?
+    var githubLink: TaskLink?
+    var jiraLink: TaskLink?
 
     init(
         id: UUID = UUID(),
         title: String,
         allottedSeconds: TimeInterval = 0,
         completedAt: Date? = nil,
-        allocations: [TaskTimeAllocation] = []
+        allocations: [TaskTimeAllocation] = [],
+        subtasks: [TaskSubtask] = [],
+        githubLink: TaskLink? = nil,
+        jiraLink: TaskLink? = nil
     ) {
         self.id = id
         self.title = title
         self.allottedSeconds = allottedSeconds
         self.completedAt = completedAt
         self.allocations = allocations
+        self.subtasks = subtasks
+        self.githubLink = githubLink
+        self.jiraLink = jiraLink
     }
 
     var isCompleted: Bool {
@@ -140,11 +169,12 @@ struct PersistedAppState: Codable {
     var focusStartedAt: Date?
     var completedSessions: [CompletedFocusSession]
     var focusCyclesInSet: Int?
-    var momentumAnchorAt: Date?
     var noBreakNoGain: Bool?
     var tasks: [TrackedTask]?
     var taskAllocationAnchorAt: Date?
     var dailyStateDay: Date?
+    var focusRunIntervals: [FocusRunInterval]?
+    var currentFocusRunStartedAt: Date?
 }
 
 final class LocalStateStore {
@@ -176,6 +206,14 @@ final class LocalStateStore {
             try data.write(to: fileURL, options: .atomic)
         } catch {
             NSLog("Flowy could not save local state: \(error.localizedDescription)")
+        }
+    }
+}
+
+extension Array where Element == FocusRunInterval {
+    func overlaps(start: Date, end: Date) -> Bool {
+        contains { interval in
+            Swift.max(interval.startedAt, start) < Swift.min(interval.endedAt, end)
         }
     }
 }
@@ -212,8 +250,8 @@ struct TaskExportRow {
     let task: String
     let status: String
     let customer: String
-    let githubURL: String
-    let jiraURL: String
+    let githubLink: TaskLink?
+    let jiraLink: TaskLink?
     let withGermain: String
     let withCustomer: String
     let durationMinutes: Int
@@ -240,12 +278,15 @@ enum TaskXLSXExporter {
         try fileManager.createDirectory(at: directory.appendingPathComponent("xl", isDirectory: true), withIntermediateDirectories: true)
         try fileManager.createDirectory(at: directory.appendingPathComponent("xl/_rels", isDirectory: true), withIntermediateDirectories: true)
         try fileManager.createDirectory(at: directory.appendingPathComponent("xl/worksheets", isDirectory: true), withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: directory.appendingPathComponent("xl/worksheets/_rels", isDirectory: true), withIntermediateDirectories: true)
 
         try write(contentTypesXML, to: directory.appendingPathComponent("[Content_Types].xml"))
         try write(rootRelationshipsXML, to: directory.appendingPathComponent("_rels/.rels"))
         try write(workbookXML, to: directory.appendingPathComponent("xl/workbook.xml"))
         try write(workbookRelationshipsXML, to: directory.appendingPathComponent("xl/_rels/workbook.xml.rels"))
+        try write(stylesXML, to: directory.appendingPathComponent("xl/styles.xml"))
         try write(worksheetXML(rows: rows), to: directory.appendingPathComponent("xl/worksheets/sheet1.xml"))
+        try write(worksheetRelationshipsXML(rows: rows), to: directory.appendingPathComponent("xl/worksheets/_rels/sheet1.xml.rels"))
     }
 
     private static func write(_ text: String, to url: URL) throws {
@@ -285,10 +326,11 @@ enum TaskXLSXExporter {
         ]
         let formatter = DateFormatter()
         formatter.dateFormat = "M/d"
+        let hyperlinks = worksheetHyperlinks(rows: rows)
 
         var xml = """
         <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-        <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
         <sheetViews><sheetView workbookViewId="0"/></sheetViews>
         <sheetFormatPr defaultRowHeight="15"/>
         <cols><col min="1" max="10" width="18" customWidth="1"/></cols>
@@ -306,8 +348,8 @@ enum TaskXLSXExporter {
                     row.task,
                     row.status,
                     row.customer,
-                    row.githubURL,
-                    row.jiraURL,
+                    row.githubLink?.title ?? "",
+                    row.jiraLink?.title ?? "",
                     row.withGermain,
                     row.withCustomer
                 ],
@@ -317,15 +359,92 @@ enum TaskXLSXExporter {
 
         xml += """
         </sheetData>
+        \(hyperlinksXML(hyperlinks))
         </worksheet>
         """
         return xml
     }
 
+    private struct WorksheetHyperlink {
+        let cell: String
+        let relationshipID: String
+        let url: String
+    }
+
+    private static func worksheetHyperlinks(rows: [TaskExportRow]) -> [WorksheetHyperlink] {
+        var hyperlinks: [WorksheetHyperlink] = []
+
+        for (offset, row) in rows.enumerated() {
+            let rowNumber = offset + 2
+            if let githubLink = row.githubLink, !githubLink.url.isEmpty {
+                hyperlinks.append(
+                    WorksheetHyperlink(
+                        cell: "F\(rowNumber)",
+                        relationshipID: "rId\(hyperlinks.count + 1)",
+                        url: githubLink.url
+                    )
+                )
+            }
+            if let jiraLink = row.jiraLink, !jiraLink.url.isEmpty {
+                hyperlinks.append(
+                    WorksheetHyperlink(
+                        cell: "G\(rowNumber)",
+                        relationshipID: "rId\(hyperlinks.count + 1)",
+                        url: jiraLink.url
+                    )
+                )
+            }
+        }
+
+        return hyperlinks
+    }
+
+    private static func hyperlinksXML(_ hyperlinks: [WorksheetHyperlink]) -> String {
+        guard !hyperlinks.isEmpty else { return "" }
+
+        let entries = hyperlinks
+            .map { "<hyperlink ref=\"\($0.cell)\" r:id=\"\($0.relationshipID)\"/>" }
+            .joined()
+        return """
+        <hyperlinks>\(entries)</hyperlinks>
+        """
+    }
+
+    private static func worksheetRelationshipsXML(rows: [TaskExportRow]) -> String {
+        let hyperlinks = worksheetHyperlinks(rows: rows)
+        let relationships = hyperlinks
+            .map {
+                "<Relationship Id=\"\($0.relationshipID)\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"\(escapeXML($0.url))\" TargetMode=\"External\"/>"
+            }
+            .joined()
+
+        return """
+        <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\(relationships)</Relationships>
+        """
+    }
+
     private static func rowXML(index: Int, values: [String], numericTail: Int? = nil) -> String {
-        var xml = "<row r=\"\(index)\">"
+        let lineCount = values
+            .map { $0.components(separatedBy: .newlines).count }
+            .max() ?? 1
+        let rowHeight = max(15, lineCount * 15)
+        let rowAttributes = lineCount > 1
+            ? " r=\"\(index)\" ht=\"\(rowHeight)\" customHeight=\"1\""
+            : " r=\"\(index)\""
+
+        var xml = "<row\(rowAttributes)>"
         for (columnIndex, value) in values.enumerated() {
-            xml += inlineStringCellXML(column: columnName(columnIndex + 1), row: index, value: value)
+            let column = columnName(columnIndex + 1)
+            let styleIndex: Int?
+            if column == "C" {
+                styleIndex = 1
+            } else if column == "F" || column == "G" {
+                styleIndex = 2
+            } else {
+                styleIndex = nil
+            }
+            xml += inlineStringCellXML(column: column, row: index, value: value, styleIndex: styleIndex)
         }
 
         if let numericTail {
@@ -336,8 +455,9 @@ enum TaskXLSXExporter {
         return xml
     }
 
-    private static func inlineStringCellXML(column: String, row: Int, value: String) -> String {
-        "<c r=\"\(column)\(row)\" t=\"inlineStr\"><is><t xml:space=\"preserve\">\(escapeXML(value))</t></is></c>"
+    private static func inlineStringCellXML(column: String, row: Int, value: String, styleIndex: Int? = nil) -> String {
+        let styleAttribute = styleIndex.map { " s=\"\($0)\"" } ?? ""
+        return "<c r=\"\(column)\(row)\"\(styleAttribute) t=\"inlineStr\"><is><t xml:space=\"preserve\">\(escapeXML(value))</t></is></c>"
     }
 
     private static func numberCellXML(column: String, row: Int, value: Int) -> String {
@@ -362,6 +482,9 @@ enum TaskXLSXExporter {
             .replacingOccurrences(of: ">", with: "&gt;")
             .replacingOccurrences(of: "\"", with: "&quot;")
             .replacingOccurrences(of: "'", with: "&apos;")
+            .replacingOccurrences(of: "\r\n", with: "&#10;")
+            .replacingOccurrences(of: "\n", with: "&#10;")
+            .replacingOccurrences(of: "\r", with: "&#10;")
     }
 
     private static let contentTypesXML = """
@@ -371,6 +494,7 @@ enum TaskXLSXExporter {
     <Default Extension="xml" ContentType="application/xml"/>
     <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
     <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+    <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
     </Types>
     """
 
@@ -392,7 +516,27 @@ enum TaskXLSXExporter {
     <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
     <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
     <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+    <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
     </Relationships>
+    """
+
+    private static let stylesXML = """
+    <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+    <fonts count="2">
+    <font><sz val="11"/><color theme="1"/><name val="Aptos"/><family val="2"/></font>
+    <font><u/><sz val="11"/><color rgb="FF0563C1"/><name val="Aptos"/><family val="2"/></font>
+    </fonts>
+    <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+    <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+    <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+    <cellXfs count="3">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment wrapText="1" vertical="top"/></xf>
+    <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+    </cellXfs>
+    <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+    </styleSheet>
     """
 }
 
@@ -479,7 +623,7 @@ struct PillPalette {
 }
 
 enum MenuMetrics {
-    static let width: CGFloat = 280
+    static let width: CGFloat = 360
 }
 
 final class StatusPillView: NSView {
@@ -517,7 +661,6 @@ final class TimerHeaderView: NSView {
     var progress = 0.0
     var phase = PomodoroPhase.focus
     var isRunning = false
-    var momentumLevel = 0
 
     init() {
         super.init(frame: NSRect(x: 0, y: 0, width: MenuMetrics.width, height: 49))
@@ -582,72 +725,6 @@ final class TimerHeaderView: NSView {
                 : NSColor.labelColor
         ]
         StatusPillRenderer.drawCentered(time, in: pillBounds, attributes: timeAttributes)
-
-        drawMomentumFire(alignedTo: pillBounds)
-    }
-
-    private func drawMomentumFire(alignedTo pillBounds: NSRect) {
-        let fireRect = NSRect(
-            x: pillBounds.maxX + 5,
-            y: pillBounds.midY - 14,
-            width: 18,
-            height: 28
-        )
-
-        if momentumLevel == 0 {
-            NSColor(calibratedWhite: 1, alpha: 0.16).setStroke()
-            let dormantPath = flamePath(in: fireRect.insetBy(dx: 2, dy: 2))
-            dormantPath.lineWidth = 1
-            dormantPath.stroke()
-            return
-        }
-
-        if momentumLevel >= 1 {
-            NSColor(calibratedRed: 0.58, green: 0.18, blue: 0.10, alpha: 0.95).setFill()
-            flamePath(in: fireRect).fill()
-        }
-
-        if momentumLevel >= 2 {
-            NSColor(calibratedRed: 0.95, green: 0.46, blue: 0.16, alpha: 0.96).setFill()
-            flamePath(in: fireRect.insetBy(dx: 3.3, dy: 5)).fill()
-        }
-
-        if momentumLevel >= 3 {
-            NSColor(calibratedRed: 1.00, green: 0.82, blue: 0.32, alpha: 1).setFill()
-            flamePath(in: fireRect.insetBy(dx: 6.2, dy: 10)).fill()
-        }
-
-        NSColor(calibratedWhite: 1, alpha: 0.18).setStroke()
-        let edgePath = flamePath(in: fireRect)
-        edgePath.lineWidth = 1
-        edgePath.stroke()
-    }
-
-    private func flamePath(in rect: NSRect) -> NSBezierPath {
-        let path = NSBezierPath()
-        path.move(to: NSPoint(x: rect.midX, y: rect.maxY))
-        path.curve(
-            to: NSPoint(x: rect.minX, y: rect.minY + rect.height * 0.34),
-            controlPoint1: NSPoint(x: rect.minX + rect.width * 0.25, y: rect.maxY - rect.height * 0.18),
-            controlPoint2: NSPoint(x: rect.minX, y: rect.minY + rect.height * 0.62)
-        )
-        path.curve(
-            to: NSPoint(x: rect.midX, y: rect.minY),
-            controlPoint1: NSPoint(x: rect.minX, y: rect.minY + rect.height * 0.12),
-            controlPoint2: NSPoint(x: rect.midX - rect.width * 0.20, y: rect.minY)
-        )
-        path.curve(
-            to: NSPoint(x: rect.maxX, y: rect.minY + rect.height * 0.34),
-            controlPoint1: NSPoint(x: rect.midX + rect.width * 0.20, y: rect.minY),
-            controlPoint2: NSPoint(x: rect.maxX, y: rect.minY + rect.height * 0.12)
-        )
-        path.curve(
-            to: NSPoint(x: rect.midX, y: rect.maxY),
-            controlPoint1: NSPoint(x: rect.maxX, y: rect.minY + rect.height * 0.62),
-            controlPoint2: NSPoint(x: rect.maxX - rect.width * 0.25, y: rect.maxY - rect.height * 0.18)
-        )
-        path.close()
-        return path
     }
 }
 
@@ -875,23 +952,89 @@ final class EndShiftETAView: NSView {
     }
 }
 
+final class PasteFriendlyTextField: NSTextField {
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        guard flags == .command, let key = event.charactersIgnoringModifiers?.lowercased() else {
+            return super.performKeyEquivalent(with: event)
+        }
+
+        switch key {
+        case "v":
+            currentEditor()?.paste(self)
+        case "c":
+            currentEditor()?.copy(self)
+        case "x":
+            currentEditor()?.cut(self)
+        case "a":
+            currentEditor()?.selectAll(self)
+        default:
+            return super.performKeyEquivalent(with: event)
+        }
+
+        return true
+    }
+}
+
 final class TaskListView: NSView, NSTextFieldDelegate {
+    private enum TimeTransferDirection {
+        case fromAnchor
+        case toAnchor
+    }
+
+    private struct PendingTimeTransfer {
+        let anchorID: UUID
+        let seconds: TimeInterval
+        let direction: TimeTransferDirection
+    }
+
+    private enum ButtonFeedback: Equatable {
+        case addTask
+        case export
+        case copy
+        case complete(UUID)
+        case assign(UUID)
+        case addSubtask(UUID)
+        case addLink(UUID)
+        case remove(UUID)
+        case editTime(UUID)
+    }
+
     var onAddTask: ((String) -> Void)?
     var onRenameTask: ((UUID, String) -> Void)?
+    var onAddSubtask: ((UUID, String) -> Void)?
+    var onAddTaskLink: ((UUID, String, String) -> Void)?
     var onCompleteTask: ((UUID) -> Void)?
     var onAssignTask: ((UUID) -> Void)?
+    var onRemoveTask: ((UUID) -> Void)?
+    var onUpdateTaskTime: ((UUID, TimeInterval) -> Void)?
+    var onTransferTaskTime: ((UUID, UUID, TimeInterval) -> Void)?
     var onExportTasks: (() -> Void)?
+    var onCopyTasks: (() -> Void)?
 
     private var tasks: [TrackedTask] = []
     private var completeRects: [UUID: NSRect] = [:]
     private var assignRects: [UUID: NSRect] = [:]
+    private var addSubtaskRects: [UUID: NSRect] = [:]
+    private var addLinkRects: [UUID: NSRect] = [:]
+    private var removeRects: [UUID: NSRect] = [:]
+    private var timeRects: [UUID: NSRect] = [:]
     private var titleRects: [UUID: NSRect] = [:]
     private var addRect = NSRect.zero
     private var exportRect = NSRect.zero
+    private var copyRect = NSRect.zero
     private var editingTaskID: UUID?
+    private var editingTimeTaskID: UUID?
+    private var pendingTimeTransfer: PendingTimeTransfer?
+    private var addingSubtaskTaskID: UUID?
+    private var addingLinkTaskID: UUID?
     private var trackedFeedbackTaskID: UUID?
-    private let newTaskField = NSTextField()
-    private let editTaskField = NSTextField()
+    private var buttonFeedback: ButtonFeedback?
+    private let newTaskField = PasteFriendlyTextField()
+    private let editTaskField = PasteFriendlyTextField()
+    private let editTimeField = PasteFriendlyTextField()
+    private let newSubtaskField = PasteFriendlyTextField()
+    private let newLinkField = PasteFriendlyTextField()
 
     init() {
         super.init(frame: NSRect(x: 0, y: 0, width: MenuMetrics.width, height: 58))
@@ -904,8 +1047,30 @@ final class TaskListView: NSView, NSTextFieldDelegate {
 
     func update(tasks: [TrackedTask]) {
         self.tasks = tasks
-        let taskRows = max(1, tasks.count)
-        frame.size.height = CGFloat(62 + taskRows * 28 + 8)
+        let taskIDs = Set(tasks.map(\.id))
+        if let editingTaskID, !taskIDs.contains(editingTaskID) {
+            self.editingTaskID = nil
+            editTaskField.isHidden = true
+        }
+        if let editingTimeTaskID, !taskIDs.contains(editingTimeTaskID) {
+            self.editingTimeTaskID = nil
+            editTimeField.isHidden = true
+        }
+        if let pendingTimeTransfer, !taskIDs.contains(pendingTimeTransfer.anchorID) {
+            self.pendingTimeTransfer = nil
+        }
+        if let addingSubtaskTaskID, !taskIDs.contains(addingSubtaskTaskID) {
+            self.addingSubtaskTaskID = nil
+            newSubtaskField.isHidden = true
+        }
+        if let addingLinkTaskID, !taskIDs.contains(addingLinkTaskID) {
+            self.addingLinkTaskID = nil
+            newLinkField.isHidden = true
+        }
+        let contentHeight = tasks.reduce(CGFloat(0)) { total, task in
+            total + rowHeight(for: task)
+        }
+        frame.size.height = CGFloat(70) + max(CGFloat(28), contentHeight)
         needsLayout = true
         needsDisplay = true
     }
@@ -913,13 +1078,21 @@ final class TaskListView: NSView, NSTextFieldDelegate {
     override func layout() {
         super.layout()
         newTaskField.frame = NSRect(x: 26, y: bounds.maxY - 57, width: bounds.width - 86, height: 22)
+        layoutTimeFieldForCurrentTask()
+        layoutSubtaskFieldForCurrentTask()
+        layoutLinkFieldForCurrentTask()
     }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         completeRects.removeAll()
         assignRects.removeAll()
+        addSubtaskRects.removeAll()
+        addLinkRects.removeAll()
+        removeRects.removeAll()
+        timeRects.removeAll()
         titleRects.removeAll()
+        copyRect = .zero
 
         drawHeader()
 
@@ -928,51 +1101,132 @@ final class TaskListView: NSView, NSTextFieldDelegate {
             return
         }
 
-        for (index, task) in tasks.enumerated() {
-            draw(task: task, index: index)
+        var rowTop = bounds.maxY - 64
+        for task in tasks {
+            draw(task: task, rowTop: rowTop)
+            rowTop -= rowHeight(for: task)
         }
     }
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
 
+        if handlePendingTransferClick(at: point) {
+            return
+        }
+
         if addRect.contains(point) {
+            showButtonFeedback(.addTask)
             addTaskFromField()
             return
         }
 
         if exportRect.contains(point) {
+            showButtonFeedback(.export)
             onExportTasks?()
+            return
+        }
+
+        if copyRect.contains(point) {
+            showButtonFeedback(.copy)
+            onCopyTasks?()
             return
         }
 
         for task in tasks {
             if let rect = completeRects[task.id], rect.contains(point) {
+                showButtonFeedback(.complete(task.id))
+                pendingTimeTransfer = nil
                 onCompleteTask?(task.id)
                 return
             }
 
             if let rect = assignRects[task.id], rect.contains(point), !task.isCompleted {
+                showButtonFeedback(.assign(task.id))
+                pendingTimeTransfer = nil
                 showTrackedFeedback(for: task.id)
                 onAssignTask?(task.id)
                 return
             }
 
+            if let rect = addSubtaskRects[task.id], rect.contains(point), !task.isCompleted {
+                showButtonFeedback(.addSubtask(task.id))
+                pendingTimeTransfer = nil
+                beginAddingSubtask(to: task)
+                return
+            }
+
+            if let rect = addLinkRects[task.id], rect.contains(point), !task.isCompleted {
+                showButtonFeedback(.addLink(task.id))
+                pendingTimeTransfer = nil
+                beginAddingLink(to: task)
+                return
+            }
+
+            if let rect = removeRects[task.id], rect.contains(point) {
+                showButtonFeedback(.remove(task.id))
+                pendingTimeTransfer = nil
+                onRemoveTask?(task.id)
+                return
+            }
+
+            if let rect = timeRects[task.id], rect.contains(point) {
+                showButtonFeedback(.editTime(task.id))
+                beginEditingTime(for: task, in: rect)
+                return
+            }
+
             if let rect = titleRects[task.id], rect.contains(point) {
+                pendingTimeTransfer = nil
                 beginRenaming(task: task, in: rect)
                 return
             }
         }
     }
 
+    private func handlePendingTransferClick(at point: NSPoint) -> Bool {
+        guard let pendingTimeTransfer else { return false }
+
+        for task in tasks where task.id != pendingTimeTransfer.anchorID {
+            let candidateRects = [
+                titleRects[task.id],
+                timeRects[task.id],
+                completeRects[task.id]
+            ].compactMap { $0 }
+            if candidateRects.contains(where: { $0.insetBy(dx: -4, dy: -4).contains(point) }) {
+                showButtonFeedback(.assign(task.id))
+                showTrackedFeedback(for: task.id)
+                switch pendingTimeTransfer.direction {
+                case .fromAnchor:
+                    onTransferTaskTime?(pendingTimeTransfer.anchorID, task.id, pendingTimeTransfer.seconds)
+                case .toAnchor:
+                    onTransferTaskTime?(task.id, pendingTimeTransfer.anchorID, pendingTimeTransfer.seconds)
+                }
+                self.pendingTimeTransfer = nil
+                needsDisplay = true
+                return true
+            }
+        }
+
+        self.pendingTimeTransfer = nil
+        needsDisplay = true
+        return false
+    }
+
     func controlTextDidEndEditing(_ notification: Notification) {
         if notification.object as? NSTextField === editTaskField {
             commitRename()
+        } else if notification.object as? NSTextField === editTimeField {
+            commitTimeEdit()
+        } else if notification.object as? NSTextField === newSubtaskField {
+            commitSubtask()
+        } else if notification.object as? NSTextField === newLinkField {
+            commitLink()
         }
     }
 
     private func configureTextFields() {
-        [newTaskField, editTaskField].forEach { field in
+        [newTaskField, editTaskField, editTimeField, newSubtaskField, newLinkField].forEach { field in
             field.font = NSFont.systemFont(ofSize: 12, weight: .regular)
             field.isBezeled = true
             field.isBordered = true
@@ -988,6 +1242,21 @@ final class TaskListView: NSView, NSTextFieldDelegate {
         editTaskField.isHidden = true
         editTaskField.target = self
         editTaskField.action = #selector(commitRename)
+
+        editTimeField.isHidden = true
+        editTimeField.placeholderString = "Minutes"
+        editTimeField.target = self
+        editTimeField.action = #selector(commitTimeEdit)
+
+        newSubtaskField.placeholderString = "New subtask"
+        newSubtaskField.isHidden = true
+        newSubtaskField.target = self
+        newSubtaskField.action = #selector(commitSubtask)
+
+        newLinkField.placeholderString = "Link title | URL"
+        newLinkField.isHidden = true
+        newLinkField.target = self
+        newLinkField.action = #selector(commitLink)
     }
 
     private func drawHeader() {
@@ -996,22 +1265,32 @@ final class TaskListView: NSView, NSTextFieldDelegate {
             .foregroundColor: NSColor.secondaryLabelColor
         ]
         "Tasks".draw(
-            in: NSRect(x: 26, y: bounds.maxY - 24, width: bounds.width - 112, height: 14),
+            in: NSRect(x: 26, y: bounds.maxY - 24, width: bounds.width - 142, height: 14),
             withAttributes: titleAttributes
         )
 
+        copyRect = NSRect(x: bounds.maxX - 108, y: bounds.maxY - 27, width: 22, height: 22)
+        drawCopyButton(in: copyRect, active: buttonFeedback == .copy)
+
         exportRect = NSRect(x: bounds.maxX - 78, y: bounds.maxY - 27, width: 22, height: 22)
-        drawExportButton(in: exportRect)
+        drawExportButton(in: exportRect, active: buttonFeedback == .export)
 
         addRect = NSRect(x: bounds.maxX - 48, y: bounds.maxY - 57, width: 22, height: 22)
         let path = NSBezierPath(ovalIn: addRect)
-        NSColor(calibratedWhite: 1, alpha: 0.11).setFill()
+        let addActive = buttonFeedback == .addTask
+        (addActive
+            ? NSColor(calibratedRed: 0.20, green: 0.84, blue: 0.29, alpha: 0.46)
+            : NSColor(calibratedWhite: 1, alpha: 0.11)
+        ).setFill()
         path.fill()
-        NSColor(calibratedWhite: 1, alpha: 0.25).setStroke()
+        (addActive
+            ? NSColor(calibratedRed: 0.20, green: 0.84, blue: 0.29, alpha: 0.75)
+            : NSColor(calibratedWhite: 1, alpha: 0.25)
+        ).setStroke()
         path.lineWidth = 1
         path.stroke()
 
-        NSColor.labelColor.setStroke()
+        (addActive ? NSColor.white : NSColor.labelColor).setStroke()
         let plus = NSBezierPath()
         plus.move(to: NSPoint(x: addRect.midX - 5, y: addRect.midY))
         plus.line(to: NSPoint(x: addRect.midX + 5, y: addRect.midY))
@@ -1022,15 +1301,15 @@ final class TaskListView: NSView, NSTextFieldDelegate {
         plus.stroke()
     }
 
-    private func drawExportButton(in rect: NSRect) {
+    private func drawExportButton(in rect: NSRect, active: Bool) {
         let path = NSBezierPath(ovalIn: rect)
-        NSColor(calibratedWhite: 1, alpha: 0.11).setFill()
+        buttonFillColor(active: active).setFill()
         path.fill()
-        NSColor(calibratedWhite: 1, alpha: 0.25).setStroke()
+        buttonStrokeColor(active: active).setStroke()
         path.lineWidth = 1
         path.stroke()
 
-        NSColor.labelColor.setStroke()
+        (active ? NSColor.white : NSColor.labelColor).setStroke()
         let arrow = NSBezierPath()
         arrow.move(to: NSPoint(x: rect.midX, y: rect.maxY - 5))
         arrow.line(to: NSPoint(x: rect.midX, y: rect.minY + 8))
@@ -1045,6 +1324,33 @@ final class TaskListView: NSView, NSTextFieldDelegate {
         arrow.stroke()
     }
 
+    private func drawCopyButton(in rect: NSRect, active: Bool) {
+        let path = NSBezierPath(ovalIn: rect)
+        buttonFillColor(active: active).setFill()
+        path.fill()
+        buttonStrokeColor(active: active).setStroke()
+        path.lineWidth = 1
+        path.stroke()
+
+        (active ? NSColor.white : NSColor.labelColor).setStroke()
+        let backRect = NSRect(x: rect.minX + 7, y: rect.minY + 7, width: 8, height: 9)
+        let frontRect = NSRect(x: rect.minX + 5, y: rect.minY + 5, width: 8, height: 9)
+        NSBezierPath(roundedRect: backRect, xRadius: 1.5, yRadius: 1.5).stroke()
+        NSBezierPath(roundedRect: frontRect, xRadius: 1.5, yRadius: 1.5).stroke()
+    }
+
+    private func buttonFillColor(active: Bool) -> NSColor {
+        active
+            ? NSColor(calibratedRed: 0.20, green: 0.84, blue: 0.29, alpha: 0.46)
+            : NSColor(calibratedWhite: 1, alpha: 0.11)
+    }
+
+    private func buttonStrokeColor(active: Bool) -> NSColor {
+        active
+            ? NSColor(calibratedRed: 0.20, green: 0.84, blue: 0.29, alpha: 0.75)
+            : NSColor(calibratedWhite: 1, alpha: 0.25)
+    }
+
     private func drawEmptyState() {
         let attributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 12, weight: .regular),
@@ -1056,20 +1362,25 @@ final class TaskListView: NSView, NSTextFieldDelegate {
         )
     }
 
-    private func draw(task: TrackedTask, index: Int) {
-        let rowTop = bounds.maxY - 64 - CGFloat(index) * 28
+    private func draw(task: TrackedTask, rowTop: CGFloat) {
         let rowRect = NSRect(x: 18, y: rowTop - 22, width: bounds.width - 36, height: 24)
         let checkboxRect = NSRect(x: rowRect.minX + 6, y: rowRect.midY - 7, width: 14, height: 14)
         let assignRect = NSRect(x: rowRect.maxX - 30, y: rowRect.midY - 9, width: 24, height: 18)
+        let addSubtaskRect = NSRect(x: rowRect.maxX - 100, y: rowRect.midY - 8, width: 18, height: 16)
+        let addLinkRect = NSRect(x: rowRect.maxX - 124, y: rowRect.midY - 8, width: 18, height: 16)
+        let removeRect = NSRect(x: rowRect.maxX - 148, y: rowRect.midY - 8, width: 18, height: 16)
+        let timeRect = NSRect(x: rowRect.maxX - 72, y: rowRect.midY - 7, width: 36, height: 16)
         completeRects[task.id] = checkboxRect
+        removeRects[task.id] = removeRect
+        timeRects[task.id] = timeRect
 
         let rowPath = NSBezierPath(roundedRect: rowRect, xRadius: 7, yRadius: 7)
-        NSColor(calibratedWhite: 1, alpha: task.isCompleted ? 0.045 : 0.075).setFill()
+        rowFillColor(for: task).setFill()
         rowPath.fill()
 
-        drawCheckbox(in: checkboxRect, checked: task.isCompleted)
+        drawCheckbox(in: checkboxRect, checked: task.isCompleted, active: buttonFeedback == .complete(task.id))
 
-        let titleRect = NSRect(x: checkboxRect.maxX + 9, y: rowRect.midY - 7, width: rowRect.width - 101, height: 16)
+        let titleRect = NSRect(x: checkboxRect.maxX + 9, y: rowRect.midY - 7, width: rowRect.width - 175, height: 16)
         titleRects[task.id] = titleRect
         let titleStyle = NSMutableParagraphStyle()
         titleStyle.lineBreakMode = .byTruncatingTail
@@ -1087,16 +1398,34 @@ final class TaskListView: NSView, NSTextFieldDelegate {
             .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular),
             .foregroundColor: NSColor.secondaryLabelColor
         ]
+        if buttonFeedback == .editTime(task.id) || editingTimeTaskID == task.id {
+            NSColor(calibratedWhite: 1, alpha: 0.10).setFill()
+            NSBezierPath(roundedRect: timeRect.insetBy(dx: -2, dy: -1), xRadius: 5, yRadius: 5).fill()
+        }
         formatTaskTime(task.allottedSeconds).draw(
-            in: NSRect(x: rowRect.maxX - 72, y: rowRect.midY - 6, width: 36, height: 14),
+            in: timeRect,
             withAttributes: timeAttributes
         )
 
+        drawSubtasks(for: task, below: rowRect)
+        drawLinks(for: task, below: rowRect)
+        layoutSubtaskFieldIfNeeded(for: task, below: rowRect)
+        layoutLinkFieldIfNeeded(for: task, below: rowRect)
+        layoutTimeFieldIfNeeded(for: task, in: timeRect)
+
+        drawRemoveButton(in: removeRect, active: buttonFeedback == .remove(task.id))
+
         guard !task.isCompleted else { return }
+
+        addSubtaskRects[task.id] = addSubtaskRect
+        drawAddSubtaskButton(in: addSubtaskRect, active: buttonFeedback == .addSubtask(task.id))
+
+        addLinkRects[task.id] = addLinkRect
+        drawAddLinkButton(in: addLinkRect, active: buttonFeedback == .addLink(task.id))
 
         assignRects[task.id] = assignRect
         let assignPath = NSBezierPath(roundedRect: assignRect, xRadius: 8, yRadius: 8)
-        let isFeedbackActive = trackedFeedbackTaskID == task.id
+        let isFeedbackActive = trackedFeedbackTaskID == task.id || buttonFeedback == .assign(task.id)
         let fillAlpha = isFeedbackActive ? 0.58 : 0.16
         let strokeAlpha = isFeedbackActive ? 0.78 : 0.32
         NSColor(calibratedRed: 0.20, green: 0.84, blue: 0.29, alpha: fillAlpha).setFill()
@@ -1106,6 +1435,194 @@ final class TaskListView: NSView, NSTextFieldDelegate {
         assignPath.stroke()
 
         drawTrackClock(in: assignRect, active: isFeedbackActive)
+    }
+
+    private func rowFillColor(for task: TrackedTask) -> NSColor {
+        if let pendingTimeTransfer {
+            if task.id == pendingTimeTransfer.anchorID {
+                switch pendingTimeTransfer.direction {
+                case .fromAnchor:
+                    return NSColor.systemRed.withAlphaComponent(0.12)
+                case .toAnchor:
+                    return NSColor(calibratedRed: 0.20, green: 0.84, blue: 0.29, alpha: 0.13)
+                }
+            }
+
+            switch pendingTimeTransfer.direction {
+            case .fromAnchor:
+                return NSColor(calibratedRed: 0.20, green: 0.84, blue: 0.29, alpha: 0.13)
+            case .toAnchor:
+                return NSColor.systemRed.withAlphaComponent(0.12)
+            }
+        }
+
+        return NSColor(calibratedWhite: 1, alpha: task.isCompleted ? 0.045 : 0.075)
+    }
+
+    private func drawSubtasks(for task: TrackedTask, below rowRect: NSRect) {
+        guard let subtasks = task.subtasks, !subtasks.isEmpty else { return }
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11, weight: .regular),
+            .foregroundColor: task.isCompleted ? NSColor.tertiaryLabelColor : NSColor.secondaryLabelColor,
+            .paragraphStyle: paragraph
+        ]
+
+        for (index, subtask) in subtasks.enumerated() {
+            let y = rowRect.minY - 17 - CGFloat(index) * 17
+            let rect = NSRect(x: rowRect.minX + 32, y: y, width: rowRect.width - 44, height: 14)
+            "+ \(subtask.title)".draw(in: rect, withAttributes: attributes)
+        }
+    }
+
+    private func drawLinks(for task: TrackedTask, below rowRect: NSRect) {
+        let links = [
+            task.githubLink.map { "GitHub: \($0.title)" },
+            task.jiraLink.map { "Jira: \($0.title)" }
+        ].compactMap { $0 }
+        guard !links.isEmpty else { return }
+
+        let subtaskCount = task.subtasks?.count ?? 0
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 10, weight: .regular),
+            .foregroundColor: task.isCompleted ? NSColor.tertiaryLabelColor : NSColor.linkColor,
+            .paragraphStyle: paragraph
+        ]
+
+        for (index, link) in links.enumerated() {
+            let y = rowRect.minY - 17 - CGFloat(subtaskCount + index) * 17
+            let rect = NSRect(x: rowRect.minX + 32, y: y, width: rowRect.width - 44, height: 14)
+            link.draw(in: rect, withAttributes: attributes)
+        }
+    }
+
+    private func layoutSubtaskFieldIfNeeded(for task: TrackedTask, below rowRect: NSRect) {
+        guard addingSubtaskTaskID == task.id else { return }
+
+        let subtaskCount = task.subtasks?.count ?? 0
+        let fieldTop = rowRect.minY - CGFloat(subtaskCount) * 17 - 4
+        newSubtaskField.frame = NSRect(
+            x: rowRect.minX + 31,
+            y: fieldTop - 22,
+            width: rowRect.width - 43,
+            height: 22
+        )
+    }
+
+    private func layoutLinkFieldIfNeeded(for task: TrackedTask, below rowRect: NSRect) {
+        guard addingLinkTaskID == task.id else { return }
+
+        let detailCount = (task.subtasks?.count ?? 0) + linkCount(for: task)
+        let fieldTop = rowRect.minY - CGFloat(detailCount) * 17 - 4
+        newLinkField.frame = NSRect(
+            x: rowRect.minX + 31,
+            y: fieldTop - 22,
+            width: rowRect.width - 43,
+            height: 22
+        )
+    }
+
+    private func layoutTimeFieldIfNeeded(for task: TrackedTask, in timeRect: NSRect) {
+        guard editingTimeTaskID == task.id else { return }
+
+        editTimeField.frame = timeRect.insetBy(dx: -5, dy: -4)
+    }
+
+    private func drawAddSubtaskButton(in rect: NSRect, active: Bool) {
+        let path = NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7)
+        (active
+            ? NSColor(calibratedRed: 0.20, green: 0.84, blue: 0.29, alpha: 0.46)
+            : NSColor(calibratedWhite: 1, alpha: 0.10)
+        ).setFill()
+        path.fill()
+        (active
+            ? NSColor(calibratedRed: 0.20, green: 0.84, blue: 0.29, alpha: 0.75)
+            : NSColor(calibratedWhite: 1, alpha: 0.24)
+        ).setStroke()
+        path.lineWidth = 1
+        path.stroke()
+
+        (active ? NSColor.white : NSColor.secondaryLabelColor).setStroke()
+        let plus = NSBezierPath()
+        plus.move(to: NSPoint(x: rect.midX - 4, y: rect.midY))
+        plus.line(to: NSPoint(x: rect.midX + 4, y: rect.midY))
+        plus.move(to: NSPoint(x: rect.midX, y: rect.midY - 4))
+        plus.line(to: NSPoint(x: rect.midX, y: rect.midY + 4))
+        plus.lineWidth = 1.2
+        plus.lineCapStyle = .round
+        plus.stroke()
+    }
+
+    private func drawAddLinkButton(in rect: NSRect, active: Bool) {
+        let path = NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7)
+        (active
+            ? NSColor(calibratedRed: 0.20, green: 0.84, blue: 0.29, alpha: 0.46)
+            : NSColor(calibratedWhite: 1, alpha: 0.10)
+        ).setFill()
+        path.fill()
+        (active
+            ? NSColor(calibratedRed: 0.20, green: 0.84, blue: 0.29, alpha: 0.75)
+            : NSColor(calibratedWhite: 1, alpha: 0.24)
+        ).setStroke()
+        path.lineWidth = 1
+        path.stroke()
+
+        (active ? NSColor.white : NSColor.secondaryLabelColor).setStroke()
+        let chain = NSBezierPath()
+        chain.move(to: NSPoint(x: rect.minX + 5, y: rect.midY - 1))
+        chain.curve(
+            to: NSPoint(x: rect.midX, y: rect.midY + 2),
+            controlPoint1: NSPoint(x: rect.minX + 5, y: rect.midY + 3),
+            controlPoint2: NSPoint(x: rect.midX - 2, y: rect.midY + 4)
+        )
+        chain.move(to: NSPoint(x: rect.midX, y: rect.midY - 2))
+        chain.curve(
+            to: NSPoint(x: rect.maxX - 5, y: rect.midY + 1),
+            controlPoint1: NSPoint(x: rect.midX + 2, y: rect.midY - 4),
+            controlPoint2: NSPoint(x: rect.maxX - 5, y: rect.midY - 3)
+        )
+        chain.lineWidth = 1.4
+        chain.lineCapStyle = .round
+        chain.stroke()
+    }
+
+    private func drawRemoveButton(in rect: NSRect, active: Bool) {
+        let path = NSBezierPath(roundedRect: rect, xRadius: 7, yRadius: 7)
+        (active
+            ? NSColor.systemRed.withAlphaComponent(0.48)
+            : NSColor(calibratedWhite: 1, alpha: 0.08)
+        ).setFill()
+        path.fill()
+        (active
+            ? NSColor.systemRed.withAlphaComponent(0.74)
+            : NSColor(calibratedWhite: 1, alpha: 0.20)
+        ).setStroke()
+        path.lineWidth = 1
+        path.stroke()
+
+        (active ? NSColor.white : NSColor.secondaryLabelColor).setStroke()
+        let minus = NSBezierPath()
+        minus.move(to: NSPoint(x: rect.minX + 5, y: rect.midY))
+        minus.line(to: NSPoint(x: rect.maxX - 5, y: rect.midY))
+        minus.lineWidth = 1.35
+        minus.lineCapStyle = .round
+        minus.stroke()
+    }
+
+    private func rowHeight(for task: TrackedTask) -> CGFloat {
+        let subtaskHeight = CGFloat(task.subtasks?.count ?? 0) * 17
+        let linkHeight = CGFloat(linkCount(for: task)) * 17
+        let inputHeight: CGFloat = addingSubtaskTaskID == task.id ? 28 : 0
+        let linkInputHeight: CGFloat = addingLinkTaskID == task.id ? 28 : 0
+        return 28 + subtaskHeight + linkHeight + inputHeight + linkInputHeight
+    }
+
+    private func linkCount(for task: TrackedTask) -> Int {
+        (task.githubLink == nil ? 0 : 1) + (task.jiraLink == nil ? 0 : 1)
     }
 
     private func showTrackedFeedback(for id: UUID) {
@@ -1119,6 +1636,17 @@ final class TaskListView: NSView, NSTextFieldDelegate {
         }
     }
 
+    private func showButtonFeedback(_ feedback: ButtonFeedback) {
+        buttonFeedback = feedback
+        needsDisplay = true
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
+            guard self?.buttonFeedback == feedback else { return }
+            self?.buttonFeedback = nil
+            self?.needsDisplay = true
+        }
+    }
+
     @objc private func addTaskFromField() {
         let title = newTaskField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return }
@@ -1128,6 +1656,12 @@ final class TaskListView: NSView, NSTextFieldDelegate {
     }
 
     private func beginRenaming(task: TrackedTask, in titleRect: NSRect) {
+        newSubtaskField.isHidden = true
+        newLinkField.isHidden = true
+        editTimeField.isHidden = true
+        addingSubtaskTaskID = nil
+        addingLinkTaskID = nil
+        editingTimeTaskID = nil
         editingTaskID = task.id
         editTaskField.stringValue = task.title
         editTaskField.frame = titleRect.insetBy(dx: -3, dy: -3)
@@ -1147,20 +1681,247 @@ final class TaskListView: NSView, NSTextFieldDelegate {
         onRenameTask?(editingTaskID, title)
     }
 
-    private func drawCheckbox(in rect: NSRect, checked: Bool) {
+    private func beginAddingSubtask(to task: TrackedTask) {
+        editTaskField.isHidden = true
+        newLinkField.isHidden = true
+        editTimeField.isHidden = true
+        editingTaskID = nil
+        addingLinkTaskID = nil
+        editingTimeTaskID = nil
+        addingSubtaskTaskID = task.id
+        update(tasks: tasks)
+        newSubtaskField.stringValue = ""
+        layoutSubtaskFieldForCurrentTask()
+        newSubtaskField.isHidden = false
+        window?.makeFirstResponder(newSubtaskField)
+    }
+
+    private func layoutSubtaskFieldForCurrentTask() {
+        guard let addingSubtaskTaskID else { return }
+
+        var rowTop = bounds.maxY - 64
+        for task in tasks {
+            let rowRect = NSRect(x: 18, y: rowTop - 22, width: bounds.width - 36, height: 24)
+            if task.id == addingSubtaskTaskID {
+                layoutSubtaskFieldIfNeeded(for: task, below: rowRect)
+                return
+            }
+            rowTop -= rowHeight(for: task)
+        }
+    }
+
+    private func beginAddingLink(to task: TrackedTask) {
+        editTaskField.isHidden = true
+        newSubtaskField.isHidden = true
+        editTimeField.isHidden = true
+        editingTaskID = nil
+        addingSubtaskTaskID = nil
+        editingTimeTaskID = nil
+        addingLinkTaskID = task.id
+        update(tasks: tasks)
+        newLinkField.stringValue = ""
+        newLinkField.placeholderString = clipboardURLString() == nil
+            ? "Link title | URL"
+            : "Link title (uses clipboard URL)"
+        layoutLinkFieldForCurrentTask()
+        newLinkField.isHidden = false
+        window?.makeFirstResponder(newLinkField)
+    }
+
+    private func layoutLinkFieldForCurrentTask() {
+        guard let addingLinkTaskID else { return }
+
+        var rowTop = bounds.maxY - 64
+        for task in tasks {
+            let rowRect = NSRect(x: 18, y: rowTop - 22, width: bounds.width - 36, height: 24)
+            if task.id == addingLinkTaskID {
+                layoutLinkFieldIfNeeded(for: task, below: rowRect)
+                return
+            }
+            rowTop -= rowHeight(for: task)
+        }
+    }
+
+    private func beginEditingTime(for task: TrackedTask, in timeRect: NSRect) {
+        editTaskField.isHidden = true
+        newSubtaskField.isHidden = true
+        newLinkField.isHidden = true
+        editingTaskID = nil
+        addingSubtaskTaskID = nil
+        addingLinkTaskID = nil
+        editingTimeTaskID = task.id
+        editTimeField.stringValue = editableTaskTime(task.allottedSeconds)
+        editTimeField.frame = timeRect.insetBy(dx: -5, dy: -4)
+        editTimeField.isHidden = false
+        window?.makeFirstResponder(editTimeField)
+        editTimeField.currentEditor()?.selectAll(nil)
+    }
+
+    private func layoutTimeFieldForCurrentTask() {
+        guard let editingTimeTaskID else { return }
+
+        var rowTop = bounds.maxY - 64
+        for task in tasks {
+            let rowRect = NSRect(x: 18, y: rowTop - 22, width: bounds.width - 36, height: 24)
+            if task.id == editingTimeTaskID {
+                let timeRect = NSRect(x: rowRect.maxX - 72, y: rowRect.midY - 7, width: 36, height: 16)
+                layoutTimeFieldIfNeeded(for: task, in: timeRect)
+                return
+            }
+            rowTop -= rowHeight(for: task)
+        }
+    }
+
+    @objc private func commitTimeEdit() {
+        guard let editingTimeTaskID else { return }
+
+        let value = editTimeField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        editTimeField.isHidden = true
+        self.editingTimeTaskID = nil
+        needsDisplay = true
+
+        let trimmedValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let seconds = parseTaskDuration(value) else { return }
+        if trimmedValue.hasPrefix("-") {
+            pendingTimeTransfer = PendingTimeTransfer(
+                anchorID: editingTimeTaskID,
+                seconds: seconds,
+                direction: .fromAnchor
+            )
+            needsDisplay = true
+        } else if trimmedValue.hasPrefix("+") {
+            pendingTimeTransfer = PendingTimeTransfer(
+                anchorID: editingTimeTaskID,
+                seconds: seconds,
+                direction: .toAnchor
+            )
+            needsDisplay = true
+        } else {
+            pendingTimeTransfer = nil
+            onUpdateTaskTime?(editingTimeTaskID, seconds)
+        }
+    }
+
+    @objc private func commitSubtask() {
+        guard let addingSubtaskTaskID else { return }
+
+        let title = newSubtaskField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        newSubtaskField.isHidden = true
+        self.addingSubtaskTaskID = nil
+        needsDisplay = true
+
+        guard !title.isEmpty else { return }
+        onAddSubtask?(addingSubtaskTaskID, title)
+    }
+
+    @objc private func commitLink() {
+        guard let addingLinkTaskID else { return }
+
+        let value = newLinkField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        newLinkField.isHidden = true
+        self.addingLinkTaskID = nil
+        needsDisplay = true
+
+        guard let linkParts = parseLinkInput(value) else { return }
+        onAddTaskLink?(addingLinkTaskID, linkParts.title, linkParts.url)
+    }
+
+    private func parseLinkInput(_ value: String) -> (title: String, url: String)? {
+        let separators = [" | ", "|", ", ", ","]
+        for separator in separators {
+            let parts = value.components(separatedBy: separator)
+            if parts.count >= 2 {
+                let title = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+                let url = parts.dropFirst().joined(separator: separator).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !title.isEmpty, !url.isEmpty {
+                    return (title, url)
+                }
+            }
+        }
+
+        let title = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty, let clipboardURL = clipboardURLString() {
+            return (title, clipboardURL)
+        }
+
+        return nil
+    }
+
+    private func clipboardURLString() -> String? {
+        guard let rawValue = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawValue.isEmpty
+        else {
+            return nil
+        }
+
+        let firstLine = rawValue
+            .components(separatedBy: .newlines)
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? rawValue
+
+        guard firstLine.localizedCaseInsensitiveContains("http://") ||
+              firstLine.localizedCaseInsensitiveContains("https://")
+        else {
+            return nil
+        }
+
+        return firstLine
+    }
+
+    private func editableTaskTime(_ seconds: TimeInterval) -> String {
+        String(max(0, Int((seconds / 60).rounded(.down))))
+    }
+
+    private func parseTaskDuration(_ value: String) -> TimeInterval? {
+        let normalized = value
+            .lowercased()
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: ",", with: ".")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "+-"))
+        guard !normalized.isEmpty else { return nil }
+
+        if normalized.contains(":") {
+            let parts = normalized.split(separator: ":")
+            guard parts.count == 2,
+                  let hours = Double(parts[0]),
+                  let minutes = Double(parts[1])
+            else {
+                return nil
+            }
+
+            return max(0, (hours * 60 + minutes) * 60)
+        }
+
+        if normalized.contains("h") {
+            let parts = normalized.split(separator: "h", omittingEmptySubsequences: false)
+            guard let hours = Double(parts.first ?? "") else { return nil }
+            let minuteText = parts.count > 1
+                ? parts[1].replacingOccurrences(of: "m", with: "")
+                : ""
+            let minutes = minuteText.isEmpty ? 0 : (Double(minuteText) ?? .nan)
+            guard minutes.isFinite else { return nil }
+            return max(0, (hours * 60 + minutes) * 60)
+        }
+
+        let minuteText = normalized.replacingOccurrences(of: "m", with: "")
+        guard let minutes = Double(minuteText) else { return nil }
+        return max(0, minutes * 60)
+    }
+
+    private func drawCheckbox(in rect: NSRect, checked: Bool, active: Bool = false) {
         let path = NSBezierPath(roundedRect: rect, xRadius: 3, yRadius: 3)
-        if checked {
+        if checked || active {
             NSColor(calibratedRed: 0.20, green: 0.84, blue: 0.29, alpha: 1).setFill()
         } else {
             NSColor.controlBackgroundColor.setFill()
         }
         path.fill()
-        if checked {
+        if checked || active {
             NSColor(calibratedWhite: 1, alpha: 0.54).setStroke()
         } else {
             NSColor.labelColor.withAlphaComponent(0.62).setStroke()
         }
-        path.lineWidth = checked ? 1.2 : 1.5
+        path.lineWidth = checked || active ? 1.2 : 1.5
         path.stroke()
 
         guard checked else { return }
@@ -1495,11 +2256,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let noBreakNoGainItem = NSMenuItem()
     private let noBreakNoGainView = IPhoneToggleView()
     private var ticker: Timer?
+    private var editKeyMonitor: Any?
     private var currentFocusStartedAt: Date?
     private var completedSessions: [CompletedFocusSession] = []
     private var focusCyclesInSet = 0
     private var focusCycleDay = Calendar.current.startOfDay(for: Date())
-    private var momentumAnchorAt: Date?
     private var noBreakNoGain = false
     private var idleAutoPauseArmedAt: Date?
     private var idleAutoPauseCandidateAt: Date?
@@ -1507,6 +2268,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var tasks: [TrackedTask] = []
     private var taskAllocationAnchorAt = Calendar.current.startOfDay(for: Date())
     private var dailyStateDay = Calendar.current.startOfDay(for: Date())
+    private var focusRunIntervals: [FocusRunInterval] = []
+    private var currentFocusRunStartedAt: Date?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -1521,6 +2284,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         configureStatusItem()
+        configureMainMenu()
+        configureEditKeyMonitor()
         configureMenu()
         restoreState()
         startTicker()
@@ -1530,6 +2295,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         persistState()
         ticker?.invalidate()
+        if let editKeyMonitor {
+            NSEvent.removeMonitor(editKeyMonitor)
+        }
     }
 
     private func configureStatusItem() {
@@ -1538,6 +2306,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusPillView.menu = menu
         statusPillView.toolTip = "Flowy Pomodoro"
         statusItem.view = statusPillView
+    }
+
+    private func configureMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(NSMenuItem(title: "Quit Flowy", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
+
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(NSMenuItem(title: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
+        editMenu.addItem(NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
+        editMenu.addItem(NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
+        editMenu.addItem(NSMenuItem(title: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    private func configureEditKeyMonitor() {
+        editKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            guard flags == .command,
+                  let key = event.charactersIgnoringModifiers?.lowercased(),
+                  let editor = NSApp.keyWindow?.firstResponder as? NSTextView
+            else {
+                return event
+            }
+
+            switch key {
+            case "v":
+                editor.paste(nil)
+            case "c":
+                editor.copy(nil)
+            case "x":
+                editor.cut(nil)
+            case "a":
+                editor.selectAll(nil)
+            default:
+                return event
+            }
+
+            return nil
+        }
     }
 
     private func configureMenu() {
@@ -1568,14 +2384,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         taskListView.onRenameTask = { [weak self] id, title in
             self?.renameTask(id: id, title: title)
         }
+        taskListView.onAddSubtask = { [weak self] id, title in
+            self?.addSubtask(to: id, title: title)
+        }
+        taskListView.onAddTaskLink = { [weak self] id, title, url in
+            self?.addTaskLink(to: id, title: title, url: url)
+        }
         taskListView.onCompleteTask = { [weak self] id in
             self?.completeTask(id: id)
         }
         taskListView.onAssignTask = { [weak self] id in
             self?.assignTime(to: id)
         }
+        taskListView.onRemoveTask = { [weak self] id in
+            self?.removeTask(id: id)
+        }
+        taskListView.onUpdateTaskTime = { [weak self] id, seconds in
+            self?.updateTaskTime(id: id, seconds: seconds)
+        }
+        taskListView.onTransferTaskTime = { [weak self] sourceID, targetID, seconds in
+            self?.transferTaskTime(from: sourceID, to: targetID, seconds: seconds)
+        }
         taskListView.onExportTasks = { [weak self] in
             self?.exportDailyTasks()
+        }
+        taskListView.onCopyTasks = { [weak self] in
+            self?.copyTaskLinesToClipboard()
         }
         taskListItem.view = taskListView
         taskListItem.isEnabled = true
@@ -1640,7 +2474,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         timerHeaderView.progress = clock.progress
         timerHeaderView.phase = clock.phase
         timerHeaderView.isRunning = clock.isRunning
-        timerHeaderView.momentumLevel = momentumLevel()
         timerHeaderView.needsDisplay = true
 
         focusCycleView.completedCycles = focusCyclesInSet
@@ -1692,6 +2525,94 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         persistState()
     }
 
+    private func addSubtask(to id: UUID, title: String) {
+        guard let index = tasks.firstIndex(where: { $0.id == id }) else { return }
+
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return }
+
+        var subtasks = tasks[index].subtasks ?? []
+        subtasks.append(TaskSubtask(title: title))
+        tasks[index].subtasks = subtasks
+        render()
+        persistState()
+    }
+
+    private func addTaskLink(to id: UUID, title: String, url: String) {
+        guard let index = tasks.firstIndex(where: { $0.id == id }) else { return }
+
+        let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty, !url.isEmpty else { return }
+
+        let link = TaskLink(title: title, url: url)
+        if isGitHubURL(url) {
+            tasks[index].githubLink = link
+        } else {
+            tasks[index].jiraLink = link
+        }
+
+        render()
+        persistState()
+    }
+
+    private func removeTask(id: UUID) {
+        guard let index = tasks.firstIndex(where: { $0.id == id }) else { return }
+
+        tasks.remove(at: index)
+        render()
+        persistState()
+    }
+
+    private func updateTaskTime(id: UUID, seconds: TimeInterval) {
+        guard let index = tasks.firstIndex(where: { $0.id == id }) else { return }
+
+        setTaskTime(at: index, seconds: seconds, on: Date())
+
+        render()
+        persistState()
+    }
+
+    private func transferTaskTime(from sourceID: UUID, to targetID: UUID, seconds: TimeInterval) {
+        guard sourceID != targetID,
+              let sourceIndex = tasks.firstIndex(where: { $0.id == sourceID }),
+              let targetIndex = tasks.firstIndex(where: { $0.id == targetID })
+        else {
+            return
+        }
+
+        let now = Date()
+        let sourceSeconds = dailyTaskSeconds(tasks[sourceIndex], on: now)
+        let targetSeconds = dailyTaskSeconds(tasks[targetIndex], on: now)
+        let movedSeconds = min(max(0, seconds), sourceSeconds)
+        guard movedSeconds > 0 else { return }
+
+        setTaskTime(at: sourceIndex, seconds: sourceSeconds - movedSeconds, on: now)
+        setTaskTime(at: targetIndex, seconds: targetSeconds + movedSeconds, on: now)
+        render()
+        persistState()
+    }
+
+    private func setTaskTime(at index: Int, seconds: TimeInterval, on date: Date) {
+        let correctedSeconds = max(0, seconds)
+        let calendar = Calendar.current
+        var allocations = (tasks[index].allocations ?? [])
+            .filter { !calendar.isDate($0.endedAt, inSameDayAs: date) }
+        if correctedSeconds > 0 {
+            allocations.append(TaskTimeAllocation(endedAt: date, duration: correctedSeconds))
+        }
+
+        tasks[index].allocations = allocations
+        tasks[index].allottedSeconds = allocations.reduce(0) { $0 + $1.duration }
+        if allocations.isEmpty {
+            tasks[index].allocations = []
+        }
+    }
+
+    private func isGitHubURL(_ url: String) -> Bool {
+        url.localizedCaseInsensitiveContains("github.com")
+    }
+
     private func completeTask(id: UUID) {
         if let index = tasks.firstIndex(where: { $0.id == id }), tasks[index].isCompleted {
             tasks[index].completedAt = nil
@@ -1730,6 +2651,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func copyTaskLinesToClipboard() {
+        let now = Date()
+        let text = taskClipboardText(for: now)
+        let html = taskClipboardHTML(for: now)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        pasteboard.setString(html, forType: .html)
+    }
+
     private func allocateTime(to id: UUID, shouldComplete: Bool) {
         guard let index = tasks.firstIndex(where: { $0.id == id }) else { return }
 
@@ -1753,15 +2684,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func dailyTaskExportRows(for date: Date) -> [TaskExportRow] {
+        dailyTaskExportRows(for: date, tasks: tasks)
+    }
+
+    private func dailyTaskExportRows(for date: Date, tasks: [TrackedTask]) -> [TaskExportRow] {
         tasks.map { task in
             TaskExportRow(
                 date: date,
                 name: "Arthur",
-                task: task.title,
+                task: exportTitle(for: task),
                 status: task.isCompleted ? "done" : "wip",
                 customer: "",
-                githubURL: "",
-                jiraURL: "",
+                githubLink: task.githubLink,
+                jiraLink: task.jiraLink,
                 withGermain: "",
                 withCustomer: "",
                 durationMinutes: Int((dailyTaskSeconds(task, on: date) / 60).rounded(.down))
@@ -1780,17 +2715,165 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return task.allottedSeconds
     }
 
+    private func exportTitle(for task: TrackedTask) -> String {
+        guard let subtasks = task.subtasks, !subtasks.isEmpty else {
+            return task.title
+        }
+
+        let subtaskLines = subtasks.map { "+ \($0.title)" }
+        return ([task.title] + subtaskLines).joined(separator: "\n")
+    }
+
+    private func taskClipboardText(for date: Date) -> String {
+        dailyTaskExportRows(for: date).map { row in
+            [
+                exportDateString(for: row.date),
+                row.name,
+                row.task,
+                row.status,
+                row.customer,
+                row.githubLink?.title ?? "",
+                row.jiraLink?.title ?? "",
+                row.withGermain,
+                row.withCustomer,
+                String(row.durationMinutes)
+            ]
+            .map(tabularClipboardCell)
+            .joined(separator: "\t")
+        }
+        .joined(separator: "\r\n")
+    }
+
+    private func taskClipboardHTML(for date: Date) -> String {
+        let rows = dailyTaskExportRows(for: date)
+            .map { row in
+                let cells = [
+                    htmlCell(exportDateString(for: row.date)),
+                    htmlCell(row.name),
+                    htmlCell(row.task),
+                    htmlCell(row.status),
+                    htmlCell(row.customer),
+                    htmlLinkCell(row.githubLink),
+                    htmlLinkCell(row.jiraLink),
+                    htmlCell(row.withGermain),
+                    htmlCell(row.withCustomer),
+                    htmlCell(String(row.durationMinutes))
+                ].joined()
+                return "<tr>\(cells)</tr>"
+            }
+            .joined()
+
+        return """
+        <html><body><table>\(rows)</table></body></html>
+        """
+    }
+
+    private func htmlCell(_ value: String) -> String {
+        "<td>\(escapeHTML(value).replacingOccurrences(of: "\n", with: "<br>"))</td>"
+    }
+
+    private func htmlLinkCell(_ link: TaskLink?) -> String {
+        guard let link, !link.url.isEmpty else {
+            return "<td></td>"
+        }
+
+        return "<td><a href=\"\(escapeHTMLAttribute(link.url))\">\(escapeHTML(link.title))</a></td>"
+    }
+
+    private func tabularClipboardCell(_ value: String) -> String {
+        guard value.contains("\t") || value.contains("\n") || value.contains("\r") || value.contains("\"") else {
+            return value
+        }
+
+        let escaped = value.replacingOccurrences(of: "\"", with: "\"\"")
+        return "\"\(escaped)\""
+    }
+
+    private func escapeHTML(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    private func escapeHTMLAttribute(_ value: String) -> String {
+        escapeHTML(value)
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&#39;")
+    }
+
+    private func exportDateString(for date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "M/d"
+        return formatter.string(from: date)
+    }
+
     private func exportFilename(for date: Date) -> String {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd"
         return "flowy-task-tracking-\(formatter.string(from: date)).xlsx"
     }
 
+    private func automaticExportURL(for date: Date) throws -> URL {
+        let fileManager = FileManager.default
+        let downloadsURL = try fileManager.url(
+            for: .downloadsDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+        let exportDirectory = downloadsURL.appendingPathComponent("Flowy Exports", isDirectory: true)
+        try fileManager.createDirectory(at: exportDirectory, withIntermediateDirectories: true)
+        return exportDirectory.appendingPathComponent(exportFilename(for: date))
+    }
+
+    private func autoExportTasksBeforeDailyReset(for date: Date) {
+        guard !tasks.isEmpty else { return }
+
+        do {
+            let outputURL = try automaticExportURL(for: date)
+            try TaskXLSXExporter.export(rows: dailyTaskExportRows(for: date), to: outputURL)
+            NSLog("Flowy automatically exported daily task tracking to \(outputURL.path)")
+        } catch {
+            NSLog("Flowy automatic daily task export failed: \(error.localizedDescription)")
+        }
+    }
+
     private func productiveSeconds(from anchor: Date, to now: Date) -> TimeInterval {
         guard now > anchor else { return 0 }
 
-        let completedSeconds = completedSessions.reduce(0) { total, session in
-            total + productiveOverlapSeconds(
+        let intervalSeconds = focusRunIntervalsForAllocation(upTo: now).reduce(0) { total, interval in
+            total + overlapSeconds(
+                start: interval.startedAt,
+                end: interval.endedAt,
+                rangeStart: anchor,
+                rangeEnd: now
+            )
+        }
+
+        return intervalSeconds + legacyCompletedSessionSeconds(from: anchor, to: now)
+    }
+
+    private func focusRunIntervalsForAllocation(upTo now: Date) -> [FocusRunInterval] {
+        var intervals = focusRunIntervals
+
+        if clock.isRunning,
+           clock.phase == .focus,
+           let currentFocusRunStartedAt,
+           now > currentFocusRunStartedAt {
+            intervals.append(FocusRunInterval(startedAt: currentFocusRunStartedAt, endedAt: now))
+        }
+
+        return intervals
+    }
+
+    private func legacyCompletedSessionSeconds(from anchor: Date, to now: Date) -> TimeInterval {
+        completedSessions.reduce(0) { total, session in
+            guard !focusRunIntervals.overlaps(start: session.startedAt, end: session.endedAt) else {
+                return total
+            }
+
+            return total + productiveOverlapSeconds(
                 sessionStart: session.startedAt,
                 sessionEnd: session.endedAt,
                 productiveDuration: session.duration,
@@ -1798,8 +2881,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 rangeEnd: now
             )
         }
-
-        return completedSeconds + activeFocusProductiveSeconds(from: anchor, to: now)
     }
 
     private func productiveOverlapSeconds(
@@ -1810,26 +2891,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rangeEnd: Date
     ) -> TimeInterval {
         let wallDuration = max(1, sessionEnd.timeIntervalSince(sessionStart))
-        let overlapStart = max(sessionStart, rangeStart)
-        let overlapEnd = min(sessionEnd, rangeEnd)
-        let overlapWallSeconds = max(0, overlapEnd.timeIntervalSince(overlapStart))
+        let overlapWallSeconds = overlapSeconds(start: sessionStart, end: sessionEnd, rangeStart: rangeStart, rangeEnd: rangeEnd)
         guard overlapWallSeconds > 0 else { return 0 }
 
         return min(productiveDuration, productiveDuration * overlapWallSeconds / wallDuration)
     }
 
-    private func activeFocusProductiveSeconds(from anchor: Date, to now: Date) -> TimeInterval {
-        guard clock.phase == .focus, let focusStartedAt = currentFocusStartedAt else { return 0 }
+    private func overlapSeconds(start: Date, end: Date, rangeStart: Date, rangeEnd: Date) -> TimeInterval {
+        let overlapStart = max(start, rangeStart)
+        let overlapEnd = min(end, rangeEnd)
+        return max(0, overlapEnd.timeIntervalSince(overlapStart))
+    }
 
-        let productiveProgress = max(0, clock.configuration.focusDuration - clock.remaining)
-        guard productiveProgress > 0 else { return 0 }
-
-        if anchor <= focusStartedAt {
-            return productiveProgress
+    private func beginCurrentFocusRunIfNeeded(at date: Date) {
+        guard clock.phase == .focus, clock.isRunning else { return }
+        if currentFocusRunStartedAt == nil {
+            currentFocusRunStartedAt = date
         }
+    }
 
-        guard clock.isRunning else { return 0 }
-        return min(productiveProgress, max(0, now.timeIntervalSince(anchor)))
+    private func endCurrentFocusRun(at date: Date) {
+        guard let startedAt = currentFocusRunStartedAt else { return }
+        if date > startedAt {
+            focusRunIntervals.append(FocusRunInterval(startedAt: startedAt, endedAt: date))
+        }
+        currentFocusRunStartedAt = nil
     }
 
     private func pauseTimerIfUserIsIdle() {
@@ -1853,7 +2939,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        clock.pause()
+        let now = Date()
+        endCurrentFocusRun(at: now)
+        clock.pause(now: now)
         idleAutoPauseArmedAt = nil
         idleAutoPauseCandidateAt = nil
         render()
@@ -1891,24 +2979,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             currentFocusStartedAt = Date()
         }
 
-        clock.start()
-        momentumAnchorAt = Date()
-        idleAutoPauseArmedAt = Date()
+        let now = Date()
+        clock.start(now: now)
+        beginCurrentFocusRunIfNeeded(at: now)
+        idleAutoPauseArmedAt = now
         idleAutoPauseCandidateAt = nil
         render()
         persistState()
     }
 
     @objc private func toggleTimer() {
-        if !clock.isRunning, clock.phase == .focus, currentFocusStartedAt == nil {
-            currentFocusStartedAt = Date()
-        }
-        clock.toggle()
+        let now = Date()
+
         if clock.isRunning {
-            momentumAnchorAt = Date()
-            idleAutoPauseArmedAt = Date()
-        } else {
+            endCurrentFocusRun(at: now)
+            clock.pause(now: now)
             idleAutoPauseArmedAt = nil
+        } else {
+            if clock.phase == .focus, currentFocusStartedAt == nil {
+                currentFocusStartedAt = now
+            }
+            clock.start(now: now)
+            beginCurrentFocusRunIfNeeded(at: now)
+            idleAutoPauseArmedAt = now
         }
         idleAutoPauseCandidateAt = nil
         render()
@@ -1925,6 +3018,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func resetFocus() {
         clock.reset()
         currentFocusStartedAt = nil
+        currentFocusRunStartedAt = nil
         idleAutoPauseArmedAt = nil
         idleAutoPauseCandidateAt = nil
         render()
@@ -1938,10 +3032,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let shouldResume = clock.isRunning
             clock.reset(to: .focus)
             if shouldResume {
-                currentFocusStartedAt = Date()
-                clock.start()
-                momentumAnchorAt = Date()
-                idleAutoPauseArmedAt = Date()
+                let now = Date()
+                currentFocusStartedAt = now
+                clock.start(now: now)
+                beginCurrentFocusRunIfNeeded(at: now)
+                idleAutoPauseArmedAt = now
                 idleAutoPauseCandidateAt = nil
             }
         }
@@ -1955,6 +3050,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .focusCompleted:
             let endedAt = Date()
             let startedAt = currentFocusStartedAt ?? endedAt.addingTimeInterval(-clock.configuration.focusDuration)
+            endCurrentFocusRun(at: endedAt)
             resetFocusCycleSetIfNeeded(now: endedAt)
             completedSessions.append(
                 CompletedFocusSession(
@@ -1965,13 +3061,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
             currentFocusStartedAt = nil
             advanceFocusCycleSet()
-            momentumAnchorAt = endedAt
 
             if noBreakNoGain {
-                currentFocusStartedAt = Date()
+                let now = Date()
+                currentFocusStartedAt = now
                 clock.reset(to: .focus)
-                clock.start()
-                idleAutoPauseArmedAt = Date()
+                clock.start(now: now)
+                beginCurrentFocusRunIfNeeded(at: now)
+                idleAutoPauseArmedAt = now
                 idleAutoPauseCandidateAt = nil
             }
         case .breakCompleted:
@@ -1990,8 +3087,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         noBreakNoGain = state.noBreakNoGain ?? false
         let today = calendarStartOfDay(for: now)
         let restoredDailyStateDay = state.dailyStateDay
+        tasks = state.tasks ?? []
+        taskAllocationAnchorAt = state.taskAllocationAnchorAt ?? calendarStartOfDay(for: now)
+        focusRunIntervals = state.focusRunIntervals ?? []
+        currentFocusRunStartedAt = state.currentFocusRunStartedAt
 
         if restoredDailyStateDay == nil || !Calendar.current.isDate(restoredDailyStateDay!, inSameDayAs: now) {
+            dailyStateDay = restoredDailyStateDay ?? calendarStartOfDay(for: state.savedAt)
             resetDailyState(now: now, shouldPersist: false)
             persistState()
             return
@@ -2001,11 +3103,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         currentFocusStartedAt = state.focusStartedAt
         focusCycleDay = dailyStateDay
         focusCyclesInSet = inferredFocusCyclesInSet(now: now)
-        momentumAnchorAt = state.momentumAnchorAt ?? completedSessions.last?.endedAt
-        tasks = state.tasks ?? []
-        taskAllocationAnchorAt = state.taskAllocationAnchorAt ?? calendarStartOfDay(for: now)
         if !Calendar.current.isDate(taskAllocationAnchorAt, inSameDayAs: now) {
             taskAllocationAnchorAt = calendarStartOfDay(for: now)
+        }
+        if state.isRunning, state.phase == .focus, currentFocusRunStartedAt == nil {
+            currentFocusRunStartedAt = state.savedAt
         }
 
         if state.isRunning {
@@ -2029,6 +3131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case .focus:
                 let endedAt = now.addingTimeInterval(-elapsed)
                 let startedAt = state.focusStartedAt ?? endedAt.addingTimeInterval(-clock.configuration.focusDuration)
+                endCurrentFocusRun(at: endedAt)
                 resetFocusCycleSetIfNeeded(now: endedAt)
                 completedSessions.append(
                     CompletedFocusSession(
@@ -2039,9 +3142,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
                 currentFocusStartedAt = nil
                 advanceFocusCycleSet()
-                momentumAnchorAt = endedAt
                 if noBreakNoGain {
                     currentFocusStartedAt = endedAt
+                    currentFocusRunStartedAt = endedAt
                     state.focusStartedAt = endedAt
                     state.phase = .focus
                     state.remaining = clock.configuration.focusDuration
@@ -2058,6 +3161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 state.isRunning = noBreakNoGain
                 if noBreakNoGain {
                     currentFocusStartedAt = now.addingTimeInterval(-elapsed)
+                    currentFocusRunStartedAt = currentFocusStartedAt
                     state.focusStartedAt = currentFocusStartedAt
                 }
             }
@@ -2070,11 +3174,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.focusStartedAt = currentFocusStartedAt
         state.completedSessions = completedSessions
         state.focusCyclesInSet = focusCyclesInSet
-        state.momentumAnchorAt = momentumAnchorAt
         state.noBreakNoGain = noBreakNoGain
         state.tasks = tasks
         state.taskAllocationAnchorAt = taskAllocationAnchorAt
         state.dailyStateDay = dailyStateDay
+        state.focusRunIntervals = focusRunIntervals
+        state.currentFocusRunStartedAt = currentFocusRunStartedAt
         state.savedAt = now
     }
 
@@ -2088,11 +3193,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 focusStartedAt: currentFocusStartedAt,
                 completedSessions: completedSessions,
                 focusCyclesInSet: focusCyclesInSet,
-                momentumAnchorAt: momentumAnchorAt,
                 noBreakNoGain: noBreakNoGain,
                 tasks: tasks,
                 taskAllocationAnchorAt: taskAllocationAnchorAt,
-                dailyStateDay: dailyStateDay
+                dailyStateDay: dailyStateDay,
+                focusRunIntervals: focusRunIntervals,
+                currentFocusRunStartedAt: currentFocusRunStartedAt
             )
         )
     }
@@ -2125,25 +3231,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let duration = clock.configuration.duration(for: clock.phase)
         return clock.remaining < duration ? "Continue" : "Start"
-    }
-
-    private func momentumLevel(now: Date = Date()) -> Int {
-        if clock.isRunning {
-            return 3
-        }
-
-        guard let momentumAnchorAt else { return 0 }
-        let idleMinutes = now.timeIntervalSince(momentumAnchorAt) / 60
-
-        if idleMinutes < 15 {
-            return 3
-        } else if idleMinutes < 30 {
-            return 2
-        } else if idleMinutes < 60 {
-            return 1
-        } else {
-            return 0
-        }
     }
 
     private func nextWinText() -> String {
@@ -2285,14 +3372,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func resetDailyState(now: Date = Date(), shouldPersist: Bool) {
         let currentDay = calendarStartOfDay(for: now)
+        autoExportTasksBeforeDailyReset(for: dailyStateDay)
         dailyStateDay = currentDay
         focusCycleDay = currentDay
         focusCyclesInSet = 0
         currentFocusStartedAt = nil
-        momentumAnchorAt = nil
         idleAutoPauseArmedAt = nil
         idleAutoPauseCandidateAt = nil
-        tasks.removeAll()
+        focusRunIntervals.removeAll()
+        currentFocusRunStartedAt = nil
+        tasks = tasks
+            .filter { !$0.isCompleted }
+            .map { task in
+                TrackedTask(
+                    id: task.id,
+                    title: task.title,
+                    subtasks: task.subtasks ?? [],
+                    githubLink: task.githubLink,
+                    jiraLink: task.jiraLink
+                )
+            }
         taskAllocationAnchorAt = currentDay
         clock.reset(to: .focus)
         render()
